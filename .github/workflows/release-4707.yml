@@ -1,0 +1,82 @@
+name: Publish Vita3K Duo 4707
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-4707.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency: release-duo-4707
+jobs:
+  release:
+    if: github.repository == 'Krystovirus/Vita3K-Duo' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch and verify the original signed build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 50624623222 --repo "$GITHUB_REPOSITORY" --name Vita3K-Duo-4707-arm64 --dir dist
+          cd dist
+          printf '%s  %s\n' '9ba83713369c292491f4ed8c0569b35d2be2aa7201fc9a3c30e0cefa3293dabb' 'Vita3K-Duo-4707-arm64.apk' 'd5a94cf871d88054d5e90cf3f888c74920ff0a885e98e00309cb01d8f4e8ddc2' 'Vita3K-Duo.patch' > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Publish the verified APK with Russian instructions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'END_NOTES'
+          **[Скачать Vita3K-Duo-4707-arm64.apk](https://github.com/Krystovirus/Vita3K-Duo/releases/download/v0.2.1-duo.4707/Vita3K-Duo-4707-arm64.apk)** · Android 9 и новее · ARM64 · 17,1 МиБ
+
+          Vita3K Duo — неофициальная сборка Vita3K 0.2.1 для двухэкранных Android-устройств, включая Retroid Pocket Duo. Основной экран показывает игру и принимает касания передней панели PS Vita. Второй экран становится чёрной сенсорной поверхностью для задней панели. Так можно одновременно управлять игрой с двух сторон.
+
+          ## Как установить
+
+          1. Скачайте файл **Vita3K-Duo-4707-arm64.apk** по ссылке выше или в разделе **Assets**. Распаковывать его не нужно.
+          2. Откройте APK на устройстве и нажмите **Установить**. Приложение появится под именем **Vita3K Duo**. Его можно установить рядом с обычной Vita3K.
+          3. При первом запуске выберите отдельную папку данных и пройдите [первоначальную настройку Vita3K](https://vita3k.org/quickstart). Игры, настройки и сохранения из другой установки автоматически не переносятся.
+
+          ## Как включить второй экран
+
+          1. Включите второй дисплей в Android и запустите Vita3K Duo на основном экране.
+          2. Откройте настройки экранного управления в эмуляторе или в меню паузы игры.
+          3. Включите **«Второй экран как задняя сенсорная панель»** (*Use external display as Rear Touch*). По умолчанию опция выключена. Выбор сохраняется для всех игр.
+          4. Вернитесь в игру. **Чёрный второй экран означает, что панель активна.** Касайтесь его одним или двумя пальцами в эпизоде, где игра использует Rear Touch. Например, в Tearaway можно проверить центр и края панели, затем удержать два пальца и отпустить один из них.
+
+          Пока второй экран активен, основной отвечает за передний сенсор. Чтобы вернуть обычное переключение панелей, отключите опцию или отсоедините второй дисплей.
+
+          ## Если касания не работают
+
+          - **Второй экран не стал чёрным.** Проверьте, что Android видит отдельный включённый дисплей, доступный приложениям для вывода презентаций. Одного зеркалирования недостаточно. Переподключите экран и вернитесь в игру.
+          - **Экран чёрный, но игра не реагирует.** Закройте меню паузы и убедитесь, что в этом месте игре нужна задняя панель. Проверьте, принимает ли сам второй экран касания.
+          - Если проблема сохраняется, [создайте issue](https://github.com/Krystovirus/Vita3K-Duo/issues) и укажите модель устройства, версию Android, игру и поведение обоих экранов.
+
+          ## Статус и обновления
+
+          Сборка экспериментальная. Проверены подпись APK, нативный обработчик касаний и логика ввода в тестах. На физическом Retroid Pocket Duo сборка пока не проверялась.
+
+          Пакет `org.vita3k.emulator.duo` подписан временным тестовым ключом. Следующую сборку с другой подписью Android может потребовать установить заново. Перед удалением приложения сохраните игровые данные.
+
+          ## Проверка и исходный код
+
+          **SHA-256 APK**
+
+          `9ba83713369c292491f4ed8c0569b35d2be2aa7201fc9a3c30e0cefa3293dabb`
+
+          [Исходники Vita3K 4707](https://github.com/Vita3K/Vita3K/tree/1d169d8a35d11d8020d62eaf958bcf84b343e46d) · [Сценарий сборки](https://github.com/Krystovirus/Vita3K-Duo/blob/2c8a54f37b2874edd27ce809aeee4fa90ed8c517/.github/workflows/duo.yml) · [Журнал сборки](https://github.com/Krystovirus/Vita3K-Duo/actions/runs/50624623222)
+
+          Изменения Duo доступны в файле `Vita3K-Duo.patch` в разделе **Assets**. Лицензия патча — GPL-2.0-only. Идея управления вторым экраном основана на [экспериментальной сборке SapphireRhodonite](https://github.com/SapphireRhodonite/Vita3K/releases/0.0.1).
+          END_NOTES
+          gh release create 'v0.2.1-duo.4707' --repo "$GITHUB_REPOSITORY" --target 2c8a54f37b2874edd27ce809aeee4fa90ed8c517 --title 'Vita3K Duo 4707 · Задняя сенсорная панель на втором экране · Android ARM64' --notes-file notes.md dist/Vita3K-Duo-4707-arm64.apk dist/SHA256SUMS dist/Vita3K-Duo.patch
+      - name: Verify published assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download 'v0.2.1-duo.4707' --repo "$GITHUB_REPOSITORY" --dir published
+          cd published
+          cmp SHA256SUMS ../dist/SHA256SUMS
+          sha256sum --check ../dist/SHA256SUMS
