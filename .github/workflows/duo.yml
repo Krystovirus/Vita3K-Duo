@@ -1,0 +1,460 @@
+name: Vita3K Duo ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/duo.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      VCPKG_ROOT: /usr/local/share/vcpkg
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-binary-cache
+    steps:
+      - name: Fetch Vita3K 4707
+        uses: actions/checkout@v7
+        with:
+          repository: Vita3K/Vita3K
+          ref: 1d169d8a35d11d8020d62eaf958bcf84b343e46d
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Reproduce and verify the Duo port
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib, subprocess, hashlib
+          root=Path('.')
+          j='android/app/src/main/java/org/vita3k/emulator/'
+          patch=[]
+          def emit(f,s):
+              p=root/f
+              orig=p.read_text(encoding="utf-8") if p.exists() else ''
+              assert s!=orig
+              patch.append('diff --git a/'+f+' b/'+f+'\n')
+              if not p.exists():patch.append('new file mode 100644\n')
+              patch.extend(difflib.unified_diff(orig.splitlines(True),s.splitlines(True),'a/'+f if p.exists() else '/dev/null','b/'+f))
+          def edit(f,*pairs):
+              s=(root/f).read_text(encoding="utf8")
+              for a,b in pairs:
+                  assert s.count(a)==1,(f,a)
+                  s=s.replace(a,b)
+              emit(f,s)
+          emit(j+'RearContacts.java','''// SPDX-License-Identifier: GPL-2.0-only
+          package org.vita3k.emulator;
+
+          /** Active contacts, independent of MotionEvent index order. Main thread only. */
+          final class RearContacts {
+              private final int[] keys = {-1, -1};
+              private final int[] ids = {-1, -1};
+              private final float[] xs = new float[2], ys = new float[2];
+              private int next;
+              void clear() { keys[0] = keys[1] = -1; }
+              void add(int key) {
+                  if (key < 0 || keys[0] == key || keys[1] == key) return;
+                  for (int i = 0; i < 2; i++) {
+                      if (keys[i] >= 0) continue;
+                      keys[i] = key;
+                      do { next = (next + 1) & 127; } while (next == ids[1-i]);
+                      ids[i] = next;
+                      break;
+                  }
+              }
+              void remove(int key) {
+                  for (int i = 0; i < 2; i++) if (keys[i] == key) keys[i] = -1;
+              }
+              private static float unit(float value, int size) {
+                  return Math.max(0f, Math.min(1f, value / Math.max(1, size-1)));
+              }
+              void update(int key, float x, float y, int width, int height) {
+                  if (!Float.isFinite(x) || !Float.isFinite(y)) { remove(key); return; }
+                  for (int i = 0; i < 2; i++) {
+                      if (keys[i] != key) continue;
+                      xs[i] = unit(x, width);
+                      ys[i] = unit(y, height);
+                  }
+              }
+              int id(int i) { return keys[i] < 0 ? -1 : ids[i]; }
+              float x(int i) { return xs[i]; }
+              float y(int i) { return ys[i]; }
+          }
+          ''')
+          emit(j+'RearDisplay.java','''// SPDX-License-Identifier: GPL-2.0-only
+          package org.vita3k.emulator;
+
+          import android.app.Presentation;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.drawable.ColorDrawable;
+          import android.hardware.display.DisplayManager;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.Log;
+          import android.view.Display;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.Window;
+          import android.view.WindowManager;
+          import java.util.Locale;
+
+          public final class RearDisplay implements DisplayManager.DisplayListener,
+                  SharedPreferences.OnSharedPreferenceChangeListener {
+              private static final String KEY = "external_rear_touch";
+              private static final String TAG = "Vita3K-Duo";
+              private final Emulator host;
+              private final DisplayManager manager;
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private final RearContacts fingers = new RearContacts();
+              private final Runnable scan = this::refresh;
+              private Panel panel;
+              private boolean running;
+              private int retries;
+
+              private static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("vita3k_duo", Context.MODE_PRIVATE);
+              }
+              public static boolean enabled(Context c) { return prefs(c).getBoolean(KEY, false); }
+              public static void setEnabled(Context c, boolean on) {
+                  prefs(c).edit().putBoolean(KEY, on).apply();
+              }
+
+              RearDisplay(Emulator host) {
+                  this.host = host;
+                  manager = host.getSystemService(DisplayManager.class);
+              }
+              void start() {
+                  if (running || manager == null) return;
+                  running = true;
+                  prefs(host).registerOnSharedPreferenceChangeListener(this);
+                  manager.registerDisplayListener(this, ui);
+                  changed();
+              }
+              void stop() {
+                  if (!running) return;
+                  running = false;
+                  ui.removeCallbacks(scan);
+                  prefs(host).unregisterOnSharedPreferenceChangeListener(this);
+                  manager.unregisterDisplayListener(this);
+                  closePanel();
+              }
+              @Override public void onSharedPreferenceChanged(SharedPreferences prefs, String key) {
+                  if (KEY.equals(key) || key == null) changed();
+              }
+              @Override public void onDisplayAdded(int id) { changed(); }
+              @Override public void onDisplayChanged(int id) { changed(); }
+              @Override public void onDisplayRemoved(int id) {
+                  if (panel != null && panel.getDisplay().getDisplayId() == id) closePanel();
+                  changed();
+              }
+              void changed() {
+                  retries = 0;
+                  ui.removeCallbacks(scan);
+                  if (running) ui.post(scan);
+              }
+              private void retry() {
+                  if (running && retries++ < 3) {
+                      ui.removeCallbacks(scan);
+                      ui.postDelayed(scan, 300L * retries);
+                  }
+              }
+              private Display findDisplay() {
+                  Display primary = host.getWindow().getDecorView().getDisplay();
+                  if (primary == null) return null;
+                  Display candidate = null;
+                  for (Display d : manager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
+                      if (!d.isValid() || d.getDisplayId() == Display.DEFAULT_DISPLAY ||
+                              d.getDisplayId() == primary.getDisplayId() || d.getState() != Display.STATE_ON ||
+                              (d.getFlags() & Display.FLAG_PRIVATE) != 0 ||
+                              (d.getFlags() & Display.FLAG_PRESENTATION) == 0) continue;
+                      // Display.getType is hidden on older SDKs. Reject known virtual, wireless and
+                      // simulated outputs without using reflection or privileged APIs.
+                      String info = d.toString().toLowerCase(Locale.ROOT);
+                      if (info.contains("virtual") || info.contains("type wifi") ||
+                              info.contains("type overlay") || info.contains("hidden")) continue;
+                      if (panel != null && panel.getDisplay().getDisplayId() == d.getDisplayId()) return d;
+                      if (candidate == null) candidate = d;
+                  }
+                  return candidate;
+              }
+              private void refresh() {
+                  if (!running || host.isFinishing() || host.isDestroyed() || !enabled(host)) {
+                      closePanel();
+                      return;
+                  }
+                  Display d = findDisplay();
+                  if (d == null) { closePanel(); retry(); return; }
+                  if (panel != null && panel.getDisplay().getDisplayId() == d.getDisplayId() &&
+                          panel.isShowing()) return;
+                  closePanel();
+                  try {
+                      Panel p = new Panel(d);
+                      panel = p;
+                      p.setOnDismissListener(dialog -> {
+                          if (panel != p) return;
+                          panel = null;
+                          reset();
+                          retry();
+                      });
+                      p.show();
+                      if (panel == p && p.isShowing()) {
+                          reset();
+                          Log.i(TAG, "Rear display active: " + d.getDisplayId());
+                      } else { closePanel(); retry(); }
+                  } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException |
+                           SecurityException | IllegalArgumentException e) {
+                      Log.w(TAG, "Rear display unavailable", e);
+                      closePanel();
+                      retry();
+                  }
+              }
+              private void closePanel() {
+                  Panel old = panel;
+                  if (old == null) return;
+                  panel = null;
+                  reset();
+                  old.setOnDismissListener(null);
+                  if (old.isShowing()) old.dismiss();
+              }
+              void reset() {
+                  fingers.clear();
+                  send();
+              }
+              private void send() {
+                  Emulator.duoRear(panel != null,
+                          fingers.id(0), fingers.x(0), fingers.y(0),
+                          fingers.id(1), fingers.x(1), fingers.y(1));
+              }
+              private boolean touch(View v, MotionEvent e) {
+                  int action = e.getActionMasked();
+                  if (!running || !host.duoPlaying() || action == MotionEvent.ACTION_CANCEL ||
+                          action == MotionEvent.ACTION_UP || v.getWidth() < 2 || v.getHeight() < 2) {
+                      reset();
+                      return true;
+                  }
+                  if (action == MotionEvent.ACTION_DOWN) fingers.clear();
+                  if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
+                      fingers.add(e.getPointerId(e.getActionIndex()));
+                  if (action == MotionEvent.ACTION_POINTER_UP)
+                      fingers.remove(e.getPointerId(e.getActionIndex()));
+                  for (int i = 0; i < e.getPointerCount(); i++)
+                      fingers.update(e.getPointerId(i), e.getX(i), e.getY(i), v.getWidth(), v.getHeight());
+                  send();
+                  return true;
+              }
+              private final class Panel extends Presentation {
+                  Panel(Display d) {
+                      super(RearDisplay.this.host, d, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+                      setCancelable(false);
+                      Window w = getWindow();
+                      if (w != null) {
+                          w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                                  WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                          w.setBackgroundDrawable(new ColorDrawable(Color.BLACK));
+                      }
+                  }
+                  @Override protected void onCreate(Bundle b) {
+                      super.onCreate(b);
+                      View pad = new View(getContext());
+                      pad.setBackgroundColor(Color.BLACK);
+                      pad.setSystemUiVisibility(View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
+                              View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
+                              View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
+                      pad.setOnTouchListener((v, e) -> panel == this && touch(v, e));
+                      pad.addOnLayoutChangeListener((v,l,t,r,bottom,ol,ot,or,ob) -> {
+                          if (panel == this && (r-l != or-ol || bottom-t != ob-ot)) reset();
+                      });
+                      setContentView(pad);
+                  }
+              }
+          }
+          ''')
+          emit('vita3k/touch/include/touch/duo.h','''// SPDX-License-Identifier: GPL-2.0-only
+          #pragma once
+
+          #include <algorithm>
+          #include <cmath>
+          #include <cstdint>
+          #include <mutex>
+
+          namespace duo {
+          struct Point {
+              int id = -1;
+              float x = 0, y = 0;
+          };
+          struct Frame {
+              bool active = false;
+              Point points[2] = {};
+          };
+          inline std::mutex guard;
+          inline Frame current;
+
+          inline void publish(Frame frame) {
+              std::lock_guard lock(guard);
+              current = frame;
+          }
+          inline Frame snapshot() {
+              std::lock_guard lock(guard);
+              return current;
+          }
+
+          // Replace only the rear sample on an actual contact. With no contact,
+          // the built-in L2 pointer and any other native rear input still work.
+          template <typename Data>
+          void write_rear(const Frame &frame, Data &rear, uint64_t stamp, bool force) {
+              if (!frame.active)
+                  return;
+              unsigned count = 0;
+              for (const auto &p : frame.points) {
+                  if (p.id < 0 || p.id > 127 || !std::isfinite(p.x) || !std::isfinite(p.y))
+                      continue;
+                  if (count == 0) {
+                      rear = {};
+                      rear.timeStamp = stamp;
+                  }
+                  auto &r = rear.report[count++];
+                  r.id = static_cast<uint8_t>(p.id);
+                  r.force = force ? 128 : 0;
+                  r.x = static_cast<int16_t>(std::lround(1919.f * std::clamp(p.x, 0.f, 1.f)));
+                  r.y = static_cast<int16_t>(108 + std::lround(781.f * std::clamp(p.y, 0.f, 1.f)));
+              }
+              if (count)
+                  rear.reportNum = count;
+          }
+          } // namespace duo
+          ''')
+          edit(j+'Emulator.java',
+          ('    private ComposeView imeOverlayView;', '''    private ComposeView imeOverlayView;
+              private RearDisplay duoDisplay;
+
+              static native void duoRear(boolean active, int id0, float x0, float y0,
+                                         int id1, float x1, float y1);
+
+              boolean duoPlaying() {
+                  return !isFinishing() && sessionViewModel != null && !nativeKeyboardRequested
+                          && !sessionViewModel.getUiState().getShowMenu()
+                          && !sessionViewModel.getUiState().isEditingControls();
+              }'''),
+          ('        installPauseMenu();','        duoDisplay = new RearDisplay(this);\n        installPauseMenu();'),
+          ('        resumeFromBackgroundIfNeeded();','        resumeFromBackgroundIfNeeded();\n        if (duoDisplay != null) duoDisplay.start();'),
+          ('        super.onConfigurationChanged(newConfig);','        super.onConfigurationChanged(newConfig);\n        if (duoDisplay != null) duoDisplay.changed();'),
+          ('    protected void onPause() {','    protected void onPause() {\n        if (duoDisplay != null) duoDisplay.stop();'),
+          ('    protected void onDestroy() {','    protected void onDestroy() {\n        if (duoDisplay != null) duoDisplay.stop();'),
+          ('    public void prepareImeForPauseMenu() {','    public void prepareImeForPauseMenu() {\n        if (duoDisplay != null) duoDisplay.reset();'),
+          ('    public void releaseControllerOverlayInputs() {','    public void releaseControllerOverlayInputs() {\n        if (duoDisplay != null) duoDisplay.reset();'))
+          anchor='        SettingsToggleRow(\n            title = stringResource(R.string.settings_controls_show),'
+          edit(j+'ui/screens/settings/OverlaySettings.kt',
+          ('import org.vita3k.emulator.ConnectedGamepad','import org.vita3k.emulator.ConnectedGamepad\nimport org.vita3k.emulator.RearDisplay'),
+          (anchor,'''        val duoContext = androidx.compose.ui.platform.LocalContext.current
+                  val duoEnabled = androidx.compose.runtime.remember(duoContext) {
+                      androidx.compose.runtime.mutableStateOf(RearDisplay.enabled(duoContext))
+                  }
+                  SettingsToggleRow(
+                      title = stringResource(R.string.duo_title),
+                      summary = stringResource(R.string.duo_summary),
+                      checked = duoEnabled.value,
+                      onCheckedChange = { on ->
+                          RearDisplay.setEnabled(duoContext, on)
+                          duoEnabled.value = on
+                      },
+                      help = SettingsHelpEntry(
+                          title = stringResource(R.string.duo_title),
+                          body = stringResource(R.string.duo_summary),
+                          scope = SettingsScope.Global
+                      ),
+                      onShowHelp = onShowHelp
+                  )
+          '''+anchor))
+          for loc,title,summary in [
+          ('','Use external display as Rear Touch','During gameplay, touch the black second screen with up to two fingers. The main screen stays on front touch. Applies to all games.'),
+          ('-ru','Второй экран как задняя сенсорная панель','Во время игры касайтесь чёрного второго экрана одним или двумя пальцами. Основной экран работает как передняя панель. Для всех игр.')]:
+              emit('android/app/src/main/res/values'+loc+'/duo.xml',f'''<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="duo_title">{title}</string>
+              <string name="duo_summary">{summary}</string>
+          </resources>
+          ''')
+          edit('android/app/build.gradle',('applicationId = "org.vita3k.emulator"','applicationId = "org.vita3k.emulator.duo"'),('abiFilters "arm64-v8a", "x86_64"','abiFilters "arm64-v8a"'))
+          edit('android/app/src/main/AndroidManifest.xml',('android:label="@string/app_name"','android:label="Vita3K Duo"'))
+          edit('vita3k/android/jni/input_overlay.cpp',('#include <touch/functions.h>','#include <touch/functions.h>\n#include <touch/duo.h>'),
+          ('} // extern "C"', '''JNIEXPORT void JNICALL
+          Java_org_vita3k_emulator_Emulator_duoRear(JNIEnv *, jclass, jboolean active,
+              jint id0, jfloat x0, jfloat y0, jint id1, jfloat x1, jfloat y1) {
+              duo::publish({ active == JNI_TRUE, { { id0, x0, y0 }, { id1, x1, y1 } } });
+          }
+
+          } // extern "C"'''))
+          f='vita3k/touch/src/touch.cpp'
+          s=(root/f).read_text()
+          s=s.replace('#include <touch/touch.h>','#include <touch/touch.h>\n#ifdef __ANDROID__\n#include <touch/duo.h>\n#endif')
+          a=s.index('static SceTouchData recover_touch_events')
+          b=s.index('// With stick-touch-pointer',a)
+          s=s[:a]+s[a:b].replace('EmuEnvState &emuenv)', 'EmuEnvState &emuenv, SceTouchPortType port)').replace('touch.touchscreen_port','port')+s[b:]
+          s=s.replace('    constexpr bool on_android = true;', '''    const auto external_rear = duo::snapshot();
+              const auto input_port = external_rear.active ? SCE_TOUCH_PORT_FRONT : touch.touchscreen_port;
+              constexpr bool on_android = true;''').replace('    constexpr bool on_android = false;', '''    const auto input_port = touch.touchscreen_port;
+              constexpr bool on_android = false;''')
+          s=s.replace('recover_touchpad_events(emuenv) : recover_touch_events(emuenv)','recover_touchpad_events(emuenv, input_port) : recover_touch_events(emuenv, input_port)').replace('buffers[touch.touchscreen_port]', 'buffers[input_port]')
+          s=s.replace('    touch.touch_buffer_idx++;','''#ifdef __ANDROID__
+              if (external_rear.active && touch.touch_mode[SCE_TOUCH_PORT_BACK] &&
+                  !emuenv.drop_inputs && !emuenv.ctrl.overlay_input_intercepted.load(std::memory_order_relaxed)) {
+                  auto &rear = touch.touch_buffers[(touch.touch_buffer_idx + 1) % MAX_TOUCH_BUFFER_SAVED][SCE_TOUCH_PORT_BACK];
+                  duo::write_rear(external_rear, rear, timestamp, touch.force_touch_enabled[SCE_TOUCH_PORT_BACK]);
+              }
+          #endif
+              touch.touch_buffer_idx++;''')
+          assert s.count('SceTouchPortType port)')>=2 and 'duo::write_rear' in s and s.count('input_port')==5
+          emit(f,s)
+          data=''.join(patch).encode()
+          print(len(data),hashlib.sha256(data).hexdigest())
+          assert hashlib.sha256(data).hexdigest()=='d5a94cf871d88054d5e90cf3f888c74920ff0a885e98e00309cb01d8f4e8ddc2'
+          Path('Vita3K-Duo.patch').write_bytes(data)
+          PY
+          git apply --check Vita3K-Duo.patch
+          git apply Vita3K-Duo.patch
+          git submodule update --init --recursive --depth 1 --jobs 8
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+      - uses: actions/cache@v6
+        with:
+          path: .vcpkg-binary-cache
+          key: duo-android-4707-arm64-v1
+      - name: Android toolchain
+        run: bash .ci/setup-android.sh
+      - name: Build ARM64 release with an ephemeral test signature
+        run: |
+          set -euo pipefail
+          sed -i 's/BUILD_TYPE="Reldebug"/BUILD_TYPE="Release"/' .ci/build-android.sh
+          bash .ci/build-android.sh "$GITHUB_WORKSPACE/out"
+          cd out
+          mv app.apk Vita3K-Duo-4707-arm64.apk
+      - name: Verify APK signature, package and native rear input
+        run: |
+          set -euo pipefail
+          cd out
+          apk=Vita3K-Duo-4707-arm64.apk
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/apksigner" verify --verbose "$apk"
+          "$tools/aapt2" dump badging "$apk" > badging.txt
+          grep -F "package: name='org.vita3k.emulator.duo'" badging.txt
+          unzip -p "$apk" lib/arm64-v8a/libVita3K.so > "$RUNNER_TEMP/libVita3K.so"
+          readelf --dyn-syms -W "$RUNNER_TEMP/libVita3K.so" | grep 'Java_org_vita3k_emulator_Emulator_duoRear$'
+          sha256sum "$apk" | tee SHA256SUMS
+          cp ../Vita3K-Duo.patch .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Vita3K-Duo-4707-arm64
+          retention-days: 7
+          path: out/
+          if-no-files-found: error
