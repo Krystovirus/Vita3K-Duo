@@ -1,0 +1,124 @@
+name: Publish Duo Stable
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Run ID from Update Duo from Vita3K master
+        type: string
+        required: true
+      sha256:
+        description: Candidate APK SHA-256 from the successful build summary
+        type: string
+        required: true
+      changes:
+        description: What changed or what was tested in this version
+        type: string
+        required: true
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: duo-stable-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Krystovirus/Vita3K-Duo'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUN_ID: ${{ inputs.candidate }}
+      EXPECTED: ${{ inputs.sha256 }}
+      CERT: 8d0d3e5b228da8d02a80ca2df14619c895cb0b2405ec1f7d2efc6a146491532c
+    steps:
+      - name: Require an approved candidate, a successful run and a newer version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]{6,16}$ && "$EXPECTED" =~ ^[a-fA-F0-9]{64}$ ]]
+          repo="$GITHUB_REPOSITORY"
+          gh api "repos/$repo/actions/runs/$RUN_ID" > meta.json
+          jq -e --arg repo "$repo" '.conclusion=="success" and .head_branch=="main" and .head_repository.full_name==$repo and .path==".github/workflows/update-duo.yml" and (.event=="workflow_dispatch" or .event=="push")' meta.json
+          commit=$(jq -r .head_sha meta.json)
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          gh run download "$RUN_ID" -R "$repo" --name Duo-candidate --dir dist
+          cd dist
+          for name in candidate.apk Duo.patch version.txt upstream.txt SHA256SUMS; do
+            [[ -f "$name" && ! -L "$name" ]]
+          done
+          sha256sum candidate.apk Duo.patch upstream.txt version.txt | diff -u SHA256SUMS -
+          printf '%s  candidate.apk\n' "$EXPECTED" | sha256sum --check
+          version=$(cat version.txt)
+          upstream=$(cat upstream.txt)
+          [[ "$upstream" =~ ^[a-f0-9]{40}$ && "$version" =~ ^[1-9][0-9]{3,6}\.[1-9][0-9]?$ ]]
+          code=$((${version%.*}*100+${version#*.}))
+          latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name)
+          [[ "$latest" =~ ^v0\.2\.1-duo\.([1-9][0-9]{3,6})\.([1-9][0-9]?)$ ]]
+          (( code > BASH_REMATCH[1]*100+BASH_REMATCH[2] ))
+          tools=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -1)
+          [[ -x "$tools" ]]
+          tools=$(dirname "$tools")
+          "$tools/apksigner" verify candidate.apk
+          "$tools/aapt2" dump badging candidate.apk > badging.txt
+          grep -F "package: name='org.vita3k.emulator.duo.stable' versionCode='$code' versionName='0.2.1-duo.$version'" badging.txt
+          grep -F "native-code: 'arm64-v8a'" badging.txt
+          printf 'TOOLS=%s\nVERSION=%s\nUPSTREAM=%s\nCOMMIT=%s\nAPK=Vita3K-Duo-%s-arm64.apk\n' "$tools" "$version" "$upstream" "$commit" "$version" >> "$GITHUB_ENV"
+      - name: Sign only this APK and verify the fixed public certificate
+        working-directory: dist
+        env:
+          P12: ${{ secrets.DUO_KEYSTORE_B64 }}
+          STORE_PASS: ${{ secrets.DUO_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          store=$(mktemp "$RUNNER_TEMP/duo-XXXXXX")
+          trap 'rm -f -- "$store"' EXIT
+          test -n "$P12" && test -n "$STORE_PASS" || exit 1
+          printf '%s' "$P12" | base64 --decode > "$store"
+          unset P12
+          "$TOOLS/apksigner" sign --ks "$store" --ks-type PKCS12 --ks-key-alias duo --ks-pass env:STORE_PASS --key-pass env:STORE_PASS --out "$APK" candidate.apk
+          unset STORE_PASS
+          "$TOOLS/apksigner" verify --verbose --print-certs "$APK" > certificate.txt
+          grep -Fx "Signer #1 certificate SHA-256 digest: $CERT" certificate.txt
+          grep -Fx 'Number of signers: 1' certificate.txt
+      - name: Publish new release and verify the updater feed
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.changes }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          tag="v0.2.1-duo.$VERSION"
+          patch="Vita3K-Duo-$VERSION.patch"
+          mv Duo.patch "$patch"
+          sha256sum "$APK" "$patch" > SHA256SUMS
+          cat > notes.md <<'END'
+          Неофициальная версия Vita3K Duo Stable для Android ARM64. Сохранены Rear Touch на втором экране, рельефный фон, управление кнопкой «Назад» и импорт игр, обновлений и DLC из папок.
+
+          END
+          printf '%s\n\n' "$NOTES" >> notes.md
+          cat >> notes.md <<'END'
+          ## Как установить
+
+          1. При переходе с Folders или Duo 4710.1 установите APK рядом со старой версией. Оставьте старую версию и её данные до проверки. Автоматического переноса игр и сохранений между пакетами нет.
+          2. Для последующих обновлений откройте меню списка игр в Vita3K Duo Stable и выберите «Проверить обновления Duo». Когда появится новая версия, нажмите «Скачать и установить». Система может запросить разрешение на установку приложений из этого источника.
+          3. Сохраните игровой прогресс перед подтверждением установки. Обновления Stable используют один пакет и одну подпись. Оригинальный android-latest.apk для этого не подходит.
+
+          ## Проверки
+
+          При проверке на старте приложение запрашивает сведения о релизе на GitHub. Загрузка запускается вручную. Перед открытием установщика Duo проверяет размер, SHA-256, пакет, версию и сертификат. Файл SHA256SUMS и полный патч к исходному коду приложены ниже.
+          END
+          printf '\n[Исходный код Vita3K](https://github.com/Vita3K/Vita3K/commit/%s) · [Проверки сборки](https://github.com/%s/actions/runs/%s)\n\nSHA-256 сертификата `%s`\n' "$UPSTREAM" "$repo" "$RUN_ID" "$CERT" >> notes.md
+          gh release create "$tag" -R "$repo" --target "$COMMIT" --title "Vita3K Duo Stable $VERSION · Android ARM64" --latest --notes-file notes.md "$APK" "$patch" SHA256SUMS
+          gh release download "$tag" -R "$repo" --dir published
+          diff -u SHA256SUMS published/SHA256SUMS
+          (cd published && sha256sum --check SHA256SUMS)
+          for attempt in 1 2 3 4 5; do
+            if gh api "repos/$repo/releases/latest" | jq -e --arg tag "$tag" --arg name "$APK" --arg repo "$repo" --arg hash "sha256:$(sha256sum "$APK" | cut -d' ' -f1)" --argjson size "$(stat -c%s "$APK")" '
+              .tag_name==$tag and .draft==false and .prerelease==false and
+              .html_url==("https://github.com/"+$repo+"/releases/tag/"+$tag) and
+              ([.assets[] | select(.name==$name and .state=="uploaded" and .size==$size and .digest==$hash and .browser_download_url==("https://github.com/"+$repo+"/releases/download/"+$tag+"/"+$name))] | length==1)'; then exit 0; fi
+            sleep 4
+          done
+          exit 1
