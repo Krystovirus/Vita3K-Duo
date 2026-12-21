@@ -1,0 +1,66 @@
+name: Publish Vita3K Duo 4710.1
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-4710.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    if: github.repository == 'Krystovirus/Vita3K-Duo' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify the specific build, create a separate release and check its public files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 50777022662 --repo "$GITHUB_REPOSITORY" --name Vita3K-Duo-4710-arm64 --dir dist
+          cd dist
+          printf '%s  %s\n' '151f36c73cfe05967a5b0da7546c4255e7f4ee8a83dbb1d9cd0a4fc71635daa4' 'Vita3K-Duo-4710-arm64.apk' '92086956184e0349aa560794675cea947874ce51be25d979f46a7bc7c709d47d' 'Vita3K-Duo-4710.patch' > expected.txt
+          diff -u expected.txt SHA256SUMS
+          sha256sum --check expected.txt
+          python3 - <<'PY'
+          import re, struct, zipfile
+          with zipfile.ZipFile('Vita3K-Duo-4710-arm64.apk') as app:
+              assert app.testzip() is None
+              native = app.read('lib/arm64-v8a/libVita3K.so')
+              assert native[:4]==b'\x7fELF' and struct.unpack_from('<H',native,18)[0]==183
+              assert b'4710-084de54' in native
+              assert b'Java_org_vita3k_emulator_Emulator_duoRear' in native
+              assert b'Java_org_vita3k_emulator_NativeLib_prepareFolder' in native
+              dex = b''.join(app.read(k) for k in app.namelist() if re.fullmatch(r'classes\d*\.dex',k))
+              for tag in [b'PCSF00001',b'external_rear_touch',b'android/app/Presentation;',b'.duo-install-',b'.duo-pack-',b'android/graphics/BitmapShader;',b'registerOnBackInvokedCallback']:
+                  assert tag in dex,tag
+              for data, labels in [('AndroidManifest.xml',['org.vita3k.emulator.duo.next','Vita3K Duo 4710']),('resources.arsc',['Use external display as Rear Touch','Import game folders','supported second screen','На подходящем втором экране'])]:
+                  blob = app.read(data)
+                  for label in labels:
+                      assert label.encode() in blob or label.encode('utf-16le') in blob,label
+          print('Verified Vita3K 4710, ARM64, JNI, menu, panel, folder import and localized resources')
+          PY
+          cat > notes.md <<'END_NOTES'
+          Неофициальная сборка для Android ARM64 на базе [Vita3K 4710](https://github.com/Vita3K/Vita3K/commit/084de54bd7ce42b4fd5ba5af1d7124bbb6416746).
+
+          ## Что изменилось
+
+          - Одно нажатие «Назад» или один свайп ставит игру на паузу и открывает быстрые настройки. Два нажатия за 450 мс завершают игру и возвращают в меню Vita3K. Если нажать позже, меню закроется и игра продолжится.
+          - Rear Touch включается автоматически при обнаружении подходящего второго дисплея. Ручной выбор в настройках сохраняется. Остались рельефный фон и поддержка двух касаний.
+          - Для Uncharted Golden Abyss (PCSF00001) добавлен обход сбоя прямого импорта. Выберите общую папку с app, patch и addcont. Приложение по очереди передаст игру, обновление и DLC штатному ZIP-установщику. Временный архив создаётся для каждого компонента отдельно. Для полной установки желательно от 8 ГБ свободного места. Другие игры по-прежнему устанавливаются напрямую из папок.
+
+          ## Установка
+
+          1. Скачайте Vita3K-Duo-4710-arm64.apk в разделе Assets и установите его на Android ARM64.
+          2. Откройте Vita3K Duo 4710. Пакет org.vita3k.emulator.duo.next устанавливается рядом с Folders 4707. Оставьте прежнее приложение и используйте отдельную папку данных при первой проверке. Игры, настройки и сохранения автоматически не переносятся.
+          3. Откройте игру с подключённым вторым экраном. Проверьте одиночное нажатие, возврат к игре, затем двойное нажатие после сохранения прогресса.
+
+          APK подписан временным тестовым ключом. Установка следующих сборок поверх этой версии не гарантируется. Проверены логика кнопки и импорта, а также совпадение 468 файлов с исходными ZIP по путям, размерам и CRC. Полная установка и работа на самой консоли ещё требуют проверки. Отдельный сбой драйвера Adreno/Vulkan не подтверждён как исправленный.
+
+          В Assets также есть файл SHA256SUMS и патч к указанному коммиту Vita3K. Образы игр и прошивка в комплект не входят.
+          END_NOTES
+          gh release create 'v0.2.1-duo.4710.1' --repo "$GITHUB_REPOSITORY" --target '75e55c6298f080fbe995bd5475cca7b97bb7af74' --title 'Vita3K Duo 4710 · Android ARM64' --notes-file notes.md 'Vita3K-Duo-4710-arm64.apk' SHA256SUMS 'Vita3K-Duo-4710.patch'
+          gh release download 'v0.2.1-duo.4710.1' --repo "$GITHUB_REPOSITORY" --dir published
+          cd published
+          diff -u ../expected.txt SHA256SUMS
+          sha256sum --check ../expected.txt
