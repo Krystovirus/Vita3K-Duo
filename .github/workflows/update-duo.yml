@@ -1,13 +1,13 @@
-name: Update Duo from Vita3K master
+name: Update Duo from Vita3K master / Обновить Duo из основной ветки
 on:
   workflow_dispatch:
     inputs:
       revision:
-        description: Duo revision 1-99 (blank uses 2 for 4710, 1 for a new core)
+        description: Duo revision / Номер сборки Duo (1–99) · 4710 → 2, new core / новое ядро → 1
         required: false
         type: string
       check_only:
-        description: Check patches and tests without building an APK
+        description: Run checks without an APK / Только проверки без сборки APK
         default: false
         type: boolean
   push:
@@ -25,13 +25,13 @@ jobs:
       VCPKG_ROOT: /usr/local/share/vcpkg
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-binary-cache
     steps:
-      - name: Fetch immutable Duo 4710.1 patch source
+      - name: Load Duo 4710.1 patch / Загрузить патч Duo 4710.1
         uses: actions/checkout@v7
         with:
           ref: 75e55c6298f080fbe995bd5475cca7b97bb7af74
           path: port
           persist-credentials: false
-      - name: Snapshot official master
+      - name: Identify upstream commit / Определить коммит Vita3K
         uses: actions/checkout@v7
         with:
           repository: Vita3K/Vita3K
@@ -39,7 +39,7 @@ jobs:
           path: upstream
           persist-credentials: false
           fetch-depth: 0
-      - name: Block conflicting files and apply the reviewed port
+      - name: Check conflicts and apply Duo patches / Проверить конфликты и применить патчи Duo
         working-directory: upstream
         env:
           REV: ${{ inputs.revision }}
@@ -53,7 +53,7 @@ jobs:
               return subprocess.check_output(['git', *args]).decode().strip()
           def unpack(s, expected):
               b = ''.join(json.loads(line.strip())+'\n' for line in s.splitlines() if line.strip()).encode()
-              if hashlib.sha256(b).hexdigest()!=expected: sys.exit("Duo patch checksum mismatch")
+              if hashlib.sha256(b).hexdigest()!=expected: sys.exit("Duo patch checksum mismatch / Контрольная сумма патча Duo не совпала")
               return b
           raw=Path('../port/.github/workflows/duo4710.yml').read_text()
           port=unpack(raw.split('lines = r"""',1)[1].split('"""',1)[0], '92086956184e0349aa560794675cea947874ce51be25d979f46a7bc7c709d47d')
@@ -726,7 +726,7 @@ jobs:
           count=int(git('rev-list','--count',base+'..HEAD'))
           build=4710+count
           rev=os.getenv('REV') or ('2' if build==4710 else '1')
-          if not re.fullmatch('[1-9][0-9]?',rev):sys.exit('Duo revision must be 1..99')
+          if not re.fullmatch('[1-9][0-9]?',rev):sys.exit('Duo revision must be 1..99 / Укажите номер сборки от 1 до 99')
           v=f'{build}.{rev}'
           code=build*100+int(rev)
           modified=set(git('diff','--no-renames','--name-only',base,head).splitlines())
@@ -734,10 +734,10 @@ jobs:
           protected.update({'.ci/build-android.sh','.ci/common.sh','.ci/setup-android.sh','android/build.gradle','android/settings.gradle'})
           risk=sorted(f for f in modified if f in protected or f.startswith(('vita3k/touch/','vita3k/android/jni/','vita3k/sdl-frontend/src/session','android/app/src/main/java/org/vita3k/emulator/ui/viewmodel/EmulationSession','android/app/src/main/java/org/libsdl/')))
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
-              print(f'## Duo {v}\n\n[Vita3K master @ {head[:10]}](https://github.com/Vita3K/Vita3K/commit/{head}) · [compare with Duo baseline](https://github.com/Vita3K/Vita3K/compare/{base}...{head})\n\n{count} new upstream commits. {len(modified)} changed files. No changes to the published app.',file=summary)
+              print(f'## Duo {v}\n\n[Vita3K master @ {head[:10]}](https://github.com/Vita3K/Vita3K/commit/{head}) · [Compare changes / Сравнить изменения](https://github.com/Vita3K/Vita3K/compare/{base}...{head})\n\nNew commits · Новые коммиты — {count}  \nChanged files · Изменённые файлы — {len(modified)}\n\nThe published release is unchanged. Опубликованный релиз остаётся без изменений.',file=summary)
               if risk:
-                  print('### Manual port required\n\n'+'\n'.join('    '+f for f in risk),file=summary)
-                  sys.exit('Protected Duo integration changed. Review before updating.')
+                  print('### Manual port required / Перенесите изменения вручную\n\n'+'\n'.join('    '+f for f in risk),file=summary)
+                  sys.exit('Review changes to protected files before updating. / Перед обновлением проверьте изменения защищённых файлов.')
           for name,patch in [('port',port),('updater',update)]:
               path=Path(os.environ['RUNNER_TEMP'])/(name+'.patch')
               path.write_bytes(patch)
@@ -762,7 +762,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Test rear touch, folder import, Back, version and update policy
+      - name: Test touch, imports, Back and updates / Проверить касания, импорт, кнопку «Назад» и обновления
         working-directory: upstream
         run: |
           set -euo pipefail
@@ -774,12 +774,12 @@ jobs:
           done
           g++ -std=c++20 -pthread -Ivita3k/touch/include/touch "$tests/rear.cpp" -o "$RUNNER_TEMP/rear"
           "$RUNNER_TEMP/rear"
-          echo "Duo regression tests passed. A device check is still required before promotion." >> "$GITHUB_STEP_SUMMARY"
+          echo "Tests passed. Check on a device before release. Автотесты пройдены. Перед выпуском проверьте сборку на устройстве." >> "$GITHUB_STEP_SUMMARY"
       - uses: android-actions/setup-android@v4
         if: ${{ !inputs.check_only }}
         with:
           packages: ''
-      - name: Android toolchain
+      - name: Android tools / Инструменты Android
         if: ${{ !inputs.check_only }}
         working-directory: upstream
         run: |
@@ -791,7 +791,7 @@ jobs:
         with:
           path: .vcpkg-binary-cache
           key: duo-android-4707-arm64-v1
-      - name: Compile without any stable signing credentials
+      - name: Build without the Stable key / Собрать без ключа Stable
         if: ${{ !inputs.check_only }}
         working-directory: upstream
         run: |
@@ -819,8 +819,8 @@ jobs:
               for label in ['Check for Duo updates','Import game folders','supported second screen','Проверить обновления Duo']: assert label.encode() in res or label.encode('utf-16le') in res,label
           PY
           sha256sum candidate.apk Duo.patch upstream.txt version.txt | tee SHA256SUMS
-          echo "### Candidate only — no stable key, no publication" >> "$GITHUB_STEP_SUMMARY"
-          echo "Run $GITHUB_RUN_ID · Duo $VERSION · APK SHA-256 $(sha256sum candidate.apk | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Test build only / Тестовая сборка без публикации" >> "$GITHUB_STEP_SUMMARY"
+          echo "Run ID / Номер запуска — $GITHUB_RUN_ID · Duo $VERSION · APK SHA-256 $(sha256sum candidate.apk | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ !inputs.check_only }}
         with:
