@@ -84,7 +84,7 @@ jobs:
           import os, re, pathlib
           text = pathlib.Path('certificate.txt').read_text()
           # Android Build Tools may add an SDK range or change the signer label.
-          digests = re.findall(r'(?im)^Signer [^\n]*?certificate SHA-256 digest:\s*([0-9a-f]{64})\s*$', text)
+          digests = re.findall(r'(?im)^V3[.]0 Signer: certificate SHA-256 digest:\s*([0-9a-f]{64})\s*$', text)
           if not digests or {item.lower() for item in digests} != {os.environ['CERT']}:
               raise SystemExit('Unexpected APK certificate')
           if not re.search(r'(?im)^Number of signers:\s*1\s*$', text):
