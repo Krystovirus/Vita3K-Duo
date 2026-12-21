@@ -1,17 +1,21 @@
-name: Publish Duo Stable
+name: Publish Duo Stable / Выпустить Duo Stable
 on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: Run ID from Update Duo from Vita3K master
+        description: Build run ID / Номер запуска сборки Duo
         type: string
         required: true
       sha256:
-        description: Candidate APK SHA-256 from the successful build summary
+        description: APK SHA-256 from Summary / SHA-256 кандидата из отчёта
         type: string
         required: true
       changes:
-        description: What changed or what was tested in this version
+        description: Release notes in English / Изменения на английском
+        type: string
+        required: true
+      changes_ru:
+        description: Release notes in Russian / Изменения на русском
         type: string
         required: true
 permissions:
@@ -30,7 +34,7 @@ jobs:
       EXPECTED: ${{ inputs.sha256 }}
       CERT: 8d0d3e5b228da8d02a80ca2df14619c895cb0b2405ec1f7d2efc6a146491532c
     steps:
-      - name: Require an approved candidate, a successful run and a newer version
+      - name: Verify candidate and version / Проверить сборку и версию
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -63,7 +67,7 @@ jobs:
           grep -F "package: name='org.vita3k.emulator.duo.stable' versionCode='$code' versionName='0.2.1-duo.$version'" badging.txt
           grep -F "native-code: 'arm64-v8a'" badging.txt
           printf 'TOOLS=%s\nVERSION=%s\nUPSTREAM=%s\nCOMMIT=%s\nAPK=Vita3K-Duo-%s-arm64.apk\n' "$tools" "$version" "$upstream" "$commit" "$version" >> "$GITHUB_ENV"
-      - name: Sign only this APK and verify the fixed public certificate
+      - name: Sign APK and verify certificate / Подписать APK и сверить сертификат
         working-directory: dist
         env:
           P12: ${{ secrets.DUO_KEYSTORE_B64 }}
@@ -90,11 +94,12 @@ jobs:
           if not re.search(r'(?im)^Number of signers:\s*1\s*$', text):
               raise SystemExit('Expected one APK signer')
           PY
-      - name: Publish new release and verify the updater feed
+      - name: Publish and check for updates / Опубликовать релиз и проверить обновления
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
-          NOTES: ${{ inputs.changes }}
+          NOTES_EN: ${{ inputs.changes }}
+          NOTES_RU: ${{ inputs.changes_ru }}
         run: |
           set -euo pipefail
           repo="$GITHUB_REPOSITORY"
@@ -102,24 +107,34 @@ jobs:
           patch="Vita3K-Duo-$VERSION.patch"
           mv Duo.patch "$patch"
           sha256sum "$APK" "$patch" > SHA256SUMS
-          cat > notes.md <<'END'
-          Неофициальная версия Vita3K Duo Stable для Android ARM64. Сохранены Rear Touch на втором экране, рельефный фон, управление кнопкой «Назад» и импорт игр, обновлений и DLC из папок.
-
-          END
-          printf '%s\n\n' "$NOTES" >> notes.md
+          printf '**[Download APK · Скачать APK](https://github.com/%s/releases/download/%s/%s)** · Android ARM64\n\n' "$repo" "$tag" "$APK" > notes.md
+          printf '## English\n\n%s\n\n' "$NOTES_EN" >> notes.md
           cat >> notes.md <<'END'
-          ## Как установить
+          This unofficial Android ARM64 build supports two-finger Rear Touch on a textured second screen, front touch on the main screen, Back controls and folder imports for games, patches and DLC.
 
-          1. При переходе с Folders или Duo 4710.1 установите APK рядом со старой версией. Оставьте старую версию и её данные до проверки. Автоматического переноса игр и сохранений между пакетами нет.
-          2. Для последующих обновлений откройте меню списка игр в Vita3K Duo Stable и выберите «Проверить обновления Duo». Когда появится новая версия, нажмите «Скачать и установить». Система может запросить разрешение на установку приложений из этого источника.
-          3. Сохраните игровой прогресс перед подтверждением установки. Обновления Stable используют один пакет и одну подпись. Оригинальный android-latest.apk для этого не подходит.
+          ### Install and update
 
-          ## Проверки
+          1. Download the ARM64 APK from **Assets**. If you use Folders or Duo 4710.1, install Stable alongside it and choose a separate data folder. Keep your old installation until you have checked your games and saves. They do not transfer automatically.
+          2. In Stable, open the game list menu and select **Check for Duo updates**. When an update is available, save your progress, select **Download and install** and confirm in Android. Android may ask you to allow installs from this source.
+          3. Startup checks only request release information from GitHub. Downloads start when you choose. Duo verifies the APK size, SHA-256, package, version and signing certificate before opening the installer. The official Vita3K APK cannot update Duo.
 
-          При проверке на старте приложение запрашивает сведения о релизе на GitHub. Загрузка запускается вручную. Перед открытием установщика Duo проверяет размер, SHA-256, пакет, версию и сертификат. Файл SHA256SUMS и полный патч к исходному коду приложены ниже.
           END
-          printf '\n[Исходный код Vita3K](https://github.com/Vita3K/Vita3K/commit/%s) · [Проверки сборки](https://github.com/%s/actions/runs/%s)\n\nSHA-256 сертификата `%s`\n' "$UPSTREAM" "$repo" "$RUN_ID" "$CERT" >> notes.md
-          gh release create "$tag" -R "$repo" --target "$COMMIT" --title "Vita3K Duo Stable $VERSION · Android ARM64" --latest --notes-file notes.md "$APK" "$patch" SHA256SUMS
+          printf '## Русский\n\n%s\n\n' "$NOTES_RU" >> notes.md
+          cat >> notes.md <<'END'
+          Неофициальная сборка для Android ARM64 поддерживает два касания на рельефной задней панели второго экрана, передний сенсор на основном экране, управление кнопкой «Назад» и установку игр, патчей и DLC из папок.
+
+          ### Установка и обновление
+
+          1. Скачайте APK для ARM64 из раздела **Assets**. Если у вас Folders или Duo 4710.1, установите Stable рядом и выберите отдельную папку данных. Сохраните прежнюю установку, пока не проверите игры и сохранения. Они не переносятся автоматически.
+          2. В меню списка игр Stable выберите **«Проверить обновления Duo»**. Когда появится обновление, сохраните прогресс, нажмите **«Скачать и установить»** и подтвердите установку в Android. Система может запросить разрешение на установку из этого источника.
+          3. При проверке на старте приложение запрашивает у GitHub только сведения о релизе. Загрузку запускаете вы. Перед установкой Duo проверяет размер APK, SHA-256, пакет, версию и сертификат подписи. Официальный APK Vita3K не обновляет Duo.
+
+          ---
+
+          **Assets** — APK · SHA256SUMS · Full patch / Полный патч
+          END
+          printf '\n[Source · Исходный код Vita3K](https://github.com/Vita3K/Vita3K/commit/%s) · [Build checks · Проверки сборки](https://github.com/%s/actions/runs/%s)\n\n**Signing certificate · Сертификат подписи (SHA-256)**  \n`%s`\n' "$UPSTREAM" "$repo" "$RUN_ID" "$CERT" >> notes.md
+          gh release create "$tag" -R "$repo" --target "$COMMIT" --title "Vita3K Duo Stable $VERSION · Release / Релиз · Android ARM64" --latest --notes-file notes.md "$APK" "$patch" SHA256SUMS
           gh release download "$tag" -R "$repo" --dir published
           diff -u SHA256SUMS published/SHA256SUMS
           (cd published && sha256sum --check SHA256SUMS)
